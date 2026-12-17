@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cookie::Cookie as RawCookie;
 use cookie_store::{Cookie, CookieStore};
 use reqwest::header;
-use reqwest::{ClientBuilder, Response, Url};
+use reqwest::{ClientBuilder, Method, RequestBuilder, Response, Url};
 use reqwest_cookie_store::CookieStoreMutex;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
@@ -107,8 +107,6 @@ impl Client {
             log::info!("some cookies are expired");
         }
 
-        let mut headers = header::HeaderMap::new();
-
         if let Some(server) = conf.server.as_ref() {
             let server_url = Url::from_str(server.as_str())
                 .with_context(|| format!("invalid server url: {server}"))?;
@@ -123,14 +121,6 @@ impl Client {
                     .insert_raw(&RawCookie::new("device_name", device_name), &server_url)
                     .context("failed to insert device_name cookie")?;
             }
-
-            if let Some(domain) = server_url.domain().or_else(|| server_url.host_str()) {
-                if let Some(csrf_token) = cookie_store.get(domain, "/", "csrf-token") {
-                    let value = header::HeaderValue::from_str(csrf_token.value())
-                        .context("invalid csrf-token header value")?;
-                    headers.insert("csrf-token", value);
-                }
-            }
         }
 
         let cookie_store = Arc::new(CookieStoreMutex::new(cookie_store));
@@ -142,7 +132,6 @@ impl Client {
             // .proxy(reqwest::Proxy::all("socks5://192.168.111.233:8001").unwrap())
             .user_agent(USER_AGENT)
             .cookie_provider(Arc::clone(&cookie_store))
-            .default_headers(headers)
             .timeout(Duration::from_millis(10000))
             .build()
             .context("build http client")?;
@@ -187,25 +176,39 @@ impl Client {
         Ok(())
     }
 
+    // Sign-in can rotate the CSRF cookie while this client stays alive.
+    fn api_request(&self, method: Method, api: &ApiName) -> Result<RequestBuilder> {
+        let url = Url::parse(&self.api_url.get_api_url(api))?;
+        let cookies = self
+            .cookie
+            .lock()
+            .map_err(|e| anyhow!("failed to lock cookie store: {e}"))?;
+        let csrf = cookies
+            .get_request_values(&url)
+            .find(|(name, _)| *name == "csrf-token");
+        let mut request = self.c.request(method, url);
+        if let Some((_, value)) = csrf {
+            request = request.header("csrf-token", value);
+        }
+        Ok(request)
+    }
+
     async fn request<T: DeserializeOwned + fmt::Debug>(
         &mut self,
         api: ApiName,
         body: Option<Map<String, Value>>,
     ) -> Result<Resp<T>> {
-        let url = self.api_url.get_api_url(&api);
-
         let rb = match body {
             Some(body) => {
                 let body = serde_json::to_string(&body)
                     .with_context(|| format!("failed to serialize request body for {api:?}"))?;
                 // the v1 login endpoint (and likely others) rejects the request with
                 // "参数错误" if the JSON body has no Content-Type, so set it explicitly.
-                self.c
-                    .post(url)
+                self.api_request(Method::POST, &api)?
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(body)
             }
-            None => self.c.get(url),
+            None => self.api_request(Method::GET, &api)?,
         };
 
         let resp = rb
@@ -1152,31 +1155,7 @@ impl Client {
     // quota (servers cap the number of concurrent terminals).
     // best-effort: callers treat failures as non-fatal since we're exiting.
     pub async fn logout(&mut self) -> Result<()> {
-        let url = self.api_url.get_api_url(&ApiName::Logout);
-        let mut req = self.c.get(url);
-        // /api/logout validates a csrf-token header (double-submit against the
-        // cookie). the token is only known after login, so read it from the
-        // cookie store here rather than relying on the default headers.
-        if let Some(server) = self.conf.server.as_ref() {
-            if let Ok(server_url) = Url::parse(server) {
-                if let Some(domain) = server_url.domain().or_else(|| server_url.host_str()) {
-                    let token = {
-                        let store = self
-                            .cookie
-                            .lock()
-                            .map_err(|e| anyhow!("failed to lock cookie store: {e}"))?;
-                        store
-                            .get(domain, "/", "csrf-token")
-                            .map(|c| c.value().to_string())
-                    };
-                    if let Some(token) = token {
-                        if let Ok(value) = header::HeaderValue::from_str(&token) {
-                            req = req.header("csrf-token", value);
-                        }
-                    }
-                }
-            }
-        }
+        let req = self.api_request(Method::GET, &ApiName::Logout)?;
         // the endpoint replies with a 302 redirect (not JSON), so just confirm
         // the request went through instead of parsing a response body.
         let resp = req.send().await.context("logout request failed")?;
@@ -1184,6 +1163,36 @@ impl Client {
         // the saved session is dead now: persist that, so the next run logs in
         // again instead of trying to reuse it and failing with "logout".
         self.change_state(State::Init).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_checks_follow_csrf_cookie_rotation() -> Result<()> {
+        let server = "https://login.example.com";
+        let mut config: Config = serde_json::from_value(json!({
+            "company_name": "example",
+            "username": "test",
+            "server": server,
+        }))?;
+        config.prepare()?;
+        let client = Client::new(config)?;
+        let url = Url::parse(server)?;
+        for value in ["initial", "rotated"] {
+            client
+                .cookie
+                .lock()
+                .unwrap()
+                .insert_raw(&RawCookie::new("csrf-token", value), &url)?;
+            let request = client
+                .api_request(Method::POST, &ApiName::TpsTokenCheck)?
+                .build()?;
+            assert_eq!(request.headers()["csrf-token"], value);
+        }
         Ok(())
     }
 }
