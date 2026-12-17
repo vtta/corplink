@@ -1,6 +1,7 @@
 use chrono::Utc;
 use std::collections::HashMap;
 use std::fmt;
+use std::io::IsTerminal;
 use std::path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -29,6 +30,8 @@ use crate::totp::{totp_offset, TIME_STEP};
 use crate::utils;
 
 const COOKIE_FILE_SUFFIX: &str = "cookies.json";
+const TPS_AUTH_TIMEOUT: Duration = Duration::from_secs(180);
+const TPS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const USER_AGENT: &str = "CorpLink/201000 (GooglePixel; Android 10; en)";
 
 #[derive(Clone)]
@@ -295,52 +298,62 @@ impl Client {
         matches!(self.conf.state.as_ref(), None | Some(State::Init))
     }
 
-    async fn check_tps_token(&mut self, token: &String) -> Result<String> {
-        // tps confirmed, try to login with token
-        let mut m = Map::new();
-        m.insert("token".to_string(), json!(token));
-
-        let resp = self
-            .request::<RespLogin>(ApiName::TpsTokenCheck, Some(m))
-            .await?;
-        match resp.code {
-            0 => resp
-                .data
-                .context("tps token check missing redirect url")
-                .map(|d| d.url),
-            _ => {
-                let msg = resp
-                    .message
-                    .unwrap_or_else(|| "tps token check failed".to_string());
-                bail!(msg)
+    async fn check_tps_token(&mut self, token: &str, poll: bool) -> Result<String> {
+        loop {
+            if poll {
+                tokio::time::sleep(TPS_POLL_INTERVAL).await;
             }
+            let body = Map::from_iter([("token".to_string(), json!(token))]);
+            let resp = self
+                .request::<RespLogin>(ApiName::TpsTokenCheck, Some(body))
+                .await?;
+            if resp.code == 0 {
+                return Ok(resp.data.context("tps token check missing data")?.url);
+            }
+            if poll && (resp.code == 3040 || resp.message.as_deref() == Some("用户未登录")) {
+                continue;
+            }
+            bail!(
+                "{}",
+                resp.message.as_deref().unwrap_or("tps token check failed")
+            );
         }
     }
 
     async fn get_otp_uri_from_tps(
         &mut self,
         method: &str,
-        url: &String,
-        token: &String,
+        url: &str,
+        token: &str,
     ) -> Result<String> {
-        log::info!("old token is: {token}");
-        log::info!("please scan the QR code or visit the following link to auth corplink:\n{url}");
-        match TerminalQrCode::from_bytes(url.as_bytes()) {
-            Ok(qr) => qr.print(),
-            Err(e) => {log::warn!("failed to generate qr code: {e}");}
+        if !matches!(method, PLATFORM_LARK | PLATFORM_OIDC) {
+            bail!("unsupported platform, please contact the developer");
         }
-        match method {
-            PLATFORM_LARK | PLATFORM_OIDC => {
-                log::info!("press enter if you finish auth");
-                let stdin = io::stdin();
-                stdin.lines().next();
-                self.check_tps_token(token).await
-            }
-            _ => {
-                // TODO: add all tps login support
-                bail!("unsupported platform, please contact the developer");
+        let interactive = io::stdin().is_terminal();
+        if interactive {
+            log::info!(target: "vpn_auth", "Sign in with {method}: {url}");
+        } else {
+            log::warn!(
+                target: "vpn_auth",
+                "Sign in with {method} within {}s: {url}",
+                TPS_AUTH_TIMEOUT.as_secs()
+            );
+        }
+        if io::stdout().is_terminal() {
+            match TerminalQrCode::from_bytes(url.as_bytes()) {
+                Ok(qr) => qr.print(),
+                Err(e) => log::warn!("failed to generate qr code: {e}"),
             }
         }
+        if interactive {
+            log::info!(target: "vpn_auth", "Press Enter after signing in");
+            utils::read_line().await?;
+            return self.check_tps_token(token, false).await;
+        }
+
+        tokio::time::timeout(TPS_AUTH_TIMEOUT, self.check_tps_token(token, true))
+            .await
+            .context("timed out waiting for sign-in approval")?
     }
 
     async fn corplink_login(&mut self) -> Result<String> {

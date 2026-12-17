@@ -69,6 +69,17 @@ cargo run --release -p corplink-client -- config.json
 }
 ```
 
+### Sign in from a background service
+
+For Feishu or OIDC sign-in, omit the password and the `feilian_v1` override
+from the example above. When stdin is not a terminal, open the newest
+`vpn_auth` link in the service's stderr log and approve it within three
+minutes. The client checks every five seconds and resumes automatically.
+The link is logged at warning level. Keep the log private.
+
+In a terminal, approve the link and press Enter. The QR code is printed
+only when stdout is a terminal.
+
 ## Recovery and UDP relay
 
 The CLI keeps its SOCKS5 listener bound during recovery. If the gateway TCP
